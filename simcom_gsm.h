@@ -4,6 +4,7 @@
 #include <HardwareSerial.h>
 #include "firmware.h"
 #include "device_id.h"
+#include "watchdog.h"
 
 #define GSM_RX GSM_RX_PIN
 #define GSM_TX GSM_TX_PIN
@@ -14,6 +15,77 @@ inline String httpCmd(const String &cmd, unsigned long waitTime, bool exitOnOk =
 extern bool gsmReady;
 extern unsigned long lastGSMRetry;
 extern String gsmAPN;
+
+// HTTP status of the most recent httpPost()/httpGet(): 0 when no HTTP answer
+// arrived at all (modem or network problem), otherwise the server's status.
+// The sketch uses it to tell "server said no" (link fine) from "link down".
+inline int &lastHttpStatus()
+{
+  static int status = 0;
+  return status;
+}
+
+// TLS settings. sslversion 4 (all versions) is what this firmware has always
+// used in the field. Build with -DGSM_SSL_VERSION=3 to pin TLS 1.2 once it has
+// been checked against the server.
+#ifndef GSM_SSL_VERSION
+#define GSM_SSL_VERSION 4
+#endif
+
+inline void gsmConfigureTls()
+{
+  httpCmd("AT+CSSLCFG=\"sslversion\",0," + String(GSM_SSL_VERSION), 500);
+#ifdef GSM_CA_CERT_FILE
+  // Verify the server certificate against a CA already stored on the modem
+  // (upload once with AT+CCERTDOWN). Without it the link is encrypted but
+  // not authenticated. Test on one unit first: a wrong certificate cuts the
+  // device off until it is reflashed over USB.
+  httpCmd("AT+CSSLCFG=\"cacert\",0,\"" GSM_CA_CERT_FILE "\"", 500);
+  httpCmd("AT+CSSLCFG=\"authmode\",0,1", 500);
+#else
+  httpCmd("AT+CSSLCFG=\"authmode\",0,0", 500);
+#endif
+  httpCmd("AT+CSSLCFG=\"ignorelocaltime\",0,1", 500);
+  httpCmd("AT+CSSLCFG=\"enableSNI\",0,1", 500);
+}
+
+// Received signal strength in dBm, or 0 when unknown (AT+CSQ 0..31, 99 = none).
+inline int gsmSignalDbm()
+{
+  if (!gsmReady) return 0;
+  while (SerialGSM.available()) SerialGSM.read();
+  String resp = httpCmd("AT+CSQ", 1500);
+  int idx = resp.indexOf("+CSQ:");
+  if (idx < 0) return 0;
+  int comma = resp.indexOf(',', idx);
+  if (comma < 0) return 0;
+  int raw = resp.substring(idx + 5, comma).toInt();
+  if (raw < 0 || raw > 31) return 0;
+  return -113 + 2 * raw;
+}
+
+// Soft-resets the modem (radio and protocol stack). Used when bring-up keeps
+// failing; the ESP32 itself, and so the relays, are not touched.
+inline void gsmModemReset()
+{
+  Serial.println("[GSM] Resetting modem (AT+CFUN=1,1)");
+  while (SerialGSM.available()) SerialGSM.read();
+  SerialGSM.println("AT+CFUN=1,1");
+  idleDelay(15000);   // the A7677S takes ~10 s to come back
+  while (SerialGSM.available()) SerialGSM.read();
+}
+
+// Registration state from a +CREG:/+CEREG: reply: true for 1 (home) or
+// 5 (roaming), whatever the URC mode n is.
+inline bool registrationOk(const String &resp, const char *tag)
+{
+  int idx = resp.indexOf(tag);
+  if (idx < 0) return false;
+  int comma = resp.indexOf(',', idx);
+  if (comma < 0) return false;
+  int stat = resp.substring(comma + 1).toInt();
+  return stat == 1 || stat == 5;
+}
 
 inline void sendAT(const String &cmd, unsigned int waitTime = 2000)
 {
@@ -29,9 +101,7 @@ inline void sendAT(const String &cmd, unsigned int waitTime = 2000)
       if (resp.endsWith("OK\r\n") || resp.endsWith("ERROR\r\n"))
         goto done;
     }
-    // Yield so the idle task can run and feed the ESP32 task watchdog.
-    // Without this, a tight busy-wait here can trigger a WDT reset.
-    delay(1);
+    gsmIdle();   // yield, feed the watchdog, keep relay checks running
  }
 done:;
 }
@@ -66,7 +136,7 @@ inline bool initGSM()
           {
             char c = SerialGSM.read(); r += c;
           }
-          delay(1); // yield for watchdog
+          gsmIdle(); // yield, feed watchdog, run relay checks
         }
         if (r.indexOf("OK") >= 0) { activeBaud = baudTable[b]; goto baud_found; }
         delay(500);
@@ -99,7 +169,7 @@ baud_found:
         char c = SerialGSM.read();
         cpinResp += c;
       }
-      delay(1); // yield for watchdog
+      gsmIdle(); // yield, feed watchdog, run relay checks
     }
     if (cpinResp.indexOf("+CPIN: READY") < 0)
     {
@@ -124,9 +194,9 @@ baud_found:
         char c = SerialGSM.read();
         resp += c;
       }
-      delay(1); // yield for watchdog
+      gsmIdle(); // yield, feed watchdog, run relay checks
     }
-    if (resp.indexOf("+CREG: 0,1") >= 0 || resp.indexOf("+CREG: 0,5") >= 0)
+    if (registrationOk(resp, "+CREG:"))
     {
       Serial.println("[GSM] Network registered!");
       break;
@@ -136,7 +206,7 @@ baud_found:
       Serial.println("[GSM] Network registration failed");
       return false;
     }
-    delay(3000);
+    idleDelay(3000);
   }
 
   sendAT("AT+CGDCONT=1,\"IP\",\"" + gsmAPN + "\"", 3000);
@@ -157,7 +227,7 @@ baud_found:
         char c = SerialGSM.read();
         actResp += c;
       }
-      delay(1); // yield for watchdog
+      gsmIdle(); // yield, feed watchdog, run relay checks
     }
     if (actResp.indexOf("+CGACT: 1,1") >= 0) break;
     if (r == 4)
@@ -178,10 +248,7 @@ baud_found:
     return false;
   }
 
-  httpCmd("AT+CSSLCFG=\"sslversion\",0,4", 500);
-  httpCmd("AT+CSSLCFG=\"authmode\",0,0", 500);
-  httpCmd("AT+CSSLCFG=\"ignorelocaltime\",0,1", 500);
-  httpCmd("AT+CSSLCFG=\"enableSNI\",0,1", 500);
+  gsmConfigureTls();
 
   return true;
 }
@@ -200,7 +267,7 @@ inline String httpCmd(const String &cmd, unsigned long waitTime, bool exitOnOk)
       if (exitOnOk && (resp.endsWith("OK\r\n") || resp.endsWith("ERROR\r\n")))
         goto done;
     }
-    delay(1); // yield for watchdog — waitTime here can be tens of seconds
+    gsmIdle(); // yield, feed watchdog, run relay checks — waitTime here can be tens of seconds
   }
 done:
   return resp;
@@ -231,7 +298,7 @@ inline String httpActionCmd(int method, unsigned long timeout)
         goto done;
       }
     }
-    delay(1); // yield for watchdog — timeout here can be up to 120s (OTA download)
+    gsmIdle(); // yield, feed watchdog, run relay checks — timeout here can be up to 120s (OTA download)
   }
 done:
   return resp;
@@ -249,7 +316,7 @@ inline bool waitPrompt(unsigned long timeout)
       buf += c;
       if (c == '>' || buf.indexOf("DOWNLOAD") >= 0) return true;
     }
-    delay(1); // yield for watchdog
+    gsmIdle(); // yield, feed watchdog, run relay checks
   }
   Serial.println("[HTTP] Prompt timeout");
   return false;
@@ -259,6 +326,7 @@ inline bool httpSetupSession();
 
 inline bool httpPost(const String &path, const String &payload, String *responseBody = nullptr)
 {
+  lastHttpStatus() = 0;
   if (!gsmReady) return false;
 
   String currentUrl = String(API_SERVER) + path;
@@ -290,7 +358,9 @@ inline bool httpPost(const String &path, const String &payload, String *response
       goto http_fail;
     }
 
-    SerialGSM.println(payload);
+    // Exactly payload.length() bytes, as declared to AT+HTTPDATA. println()
+    // added a CR LF that the modem then read as a stray AT line.
+    SerialGSM.print(payload);
 
     {
       String dataConfirm;
@@ -304,7 +374,7 @@ inline bool httpPost(const String &path, const String &payload, String *response
           if (dataConfirm.endsWith("OK\r\n") || dataConfirm.endsWith("ERROR\r\n"))
             goto data_done;
         }
-        delay(1); // yield for watchdog
+        gsmIdle(); // yield, feed watchdog, run relay checks
       }
       data_done: ;
     }
@@ -321,6 +391,7 @@ inline bool httpPost(const String &path, const String &payload, String *response
         if (c2 > 0)
           code = resp.substring(c1 + 1, c2).toInt();
       }
+      if (code >= 100 && code < 600) lastHttpStatus() = code;
 
       if (code >= 200 && code < 300)
       {
@@ -349,7 +420,7 @@ inline bool httpPost(const String &path, const String &payload, String *response
 
       if (code >= 400 && code < 500)
       {
-        Serial.println("[HTTP] Client error");
+        Serial.printf("[HTTP] Rejected by server: %d\n", code);
         return false;
       }
     }
@@ -370,6 +441,7 @@ inline bool httpPost(const String &path, const String &payload, String *response
 
 inline bool httpGet(const String &path, String *responseBody = nullptr)
 {
+  lastHttpStatus() = 0;
   if (!gsmReady) return false;
 
   String currentUrl = String(API_SERVER) + path;
@@ -394,6 +466,7 @@ inline bool httpGet(const String &path, String *responseBody = nullptr)
         int c2 = resp.indexOf(',', c1 + 1);
         if (c2 > 0) code = resp.substring(c1 + 1, c2).toInt();
       }
+      if (code >= 100 && code < 600) lastHttpStatus() = code;
 
       if (code >= 200 && code < 300)
       {
@@ -472,7 +545,7 @@ static void consumeOK(unsigned long timeout_ms)
       if (c == pattern[match]) { match++; if (pattern[match] == 0) return; }
       else { match = (c == pattern[0]) ? 1 : 0; }
     }
-    delay(1); // yield for watchdog
+    gsmIdle(); // yield, feed watchdog, run relay checks
   }
 }
 
@@ -485,10 +558,7 @@ inline bool httpSetupSession()
   httpCmd("AT+HTTPTERM", 500);
   delay(100);
   if (httpCmd("AT+HTTPINIT", 3000).indexOf("ERROR") >= 0) return false;
-  httpCmd("AT+CSSLCFG=\"sslversion\",0,4", 500);
-  httpCmd("AT+CSSLCFG=\"authmode\",0,0", 500);
-  httpCmd("AT+CSSLCFG=\"ignorelocaltime\",0,1", 500);
-  httpCmd("AT+CSSLCFG=\"enableSNI\",0,1", 500);
+  gsmConfigureTls();
   httpCmd("AT+HTTPPARA=\"REDIR\",1", 200);
   httpCmd("AT+HTTPPARA=\"TIMEOUT\",180", 200);
   httpCmd("AT+HTTPPARA=\"BREAK\",0", 200);
@@ -576,6 +646,10 @@ inline bool gsmDownloadStreamOnce(const String &url, StreamCallback cb)
           segRemain -= got;
           total += got;
         }
+        else
+        {
+          gsmIdle();
+        }
         continue;
       }
 
@@ -606,7 +680,7 @@ inline bool gsmDownloadStreamOnce(const String &url, StreamCallback cb)
               }
               else
               {
-                delay(1); // yield for watchdog
+                gsmIdle(); // yield, feed watchdog, run relay checks
               }
             }
             if (!gotNL) goto http_fail;
@@ -633,7 +707,7 @@ inline bool gsmDownloadStreamOnce(const String &url, StreamCallback cb)
       }
       else
       {
-        delay(1); // yield for watchdog when nothing is currently available
+        gsmIdle(); // yield, feed watchdog, run relay checks when nothing is currently available
       }
     }
 
@@ -706,7 +780,7 @@ inline bool gsmDownloadStream(const String &url, size_t expectedSize, StreamCall
         // recover after killing a connection, so immediate retries fail on a
         // dead link. Spacing them out lands each retry in a fresh healthy
         // window. delay() also yields, feeding the idle task.
-        delay(3000UL * (unsigned long)attempt * (unsigned long)attempt);
+        idleDelay(3000UL * (unsigned long)attempt * (unsigned long)attempt);
       }
 
       // Each attempt re-downloads the whole range into the buffer from scratch;
